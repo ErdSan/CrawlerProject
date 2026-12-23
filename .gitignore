@@ -1,0 +1,24 @@
+﻿# Virtual environments
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# IDE
+.idea/*
+!.idea/runConfigurations/
+.vscode/
+
+# Local env / artifacts
+.env
+*.log
+data/
+output/
