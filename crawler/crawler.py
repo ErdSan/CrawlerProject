@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import time
-from typing import Iterable
+from typing import Any, Iterable
 
 import aiohttp
+
+from .parser import HTMLParser
 
 
 class AsyncCrawler:
@@ -19,6 +21,7 @@ class AsyncCrawler:
         read_timeout: float = 15.0,
         total_timeout: float | None = 30.0,
         user_agent: str = "AsyncCrawler/1.0 (+https://example.com/bot)",
+        parser: HTMLParser | None = None,
     ) -> None:
         self.max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
@@ -31,6 +34,7 @@ class AsyncCrawler:
         )
         self._headers = {"User-Agent": user_agent}
         self._session: aiohttp.ClientSession | None = None
+        self._parser = parser or HTMLParser()
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         """Создаёт HTTP-сессию при первом использовании (ленивая инициализация)."""
@@ -108,6 +112,18 @@ class AsyncCrawler:
             if content is not None:
                 results[url] = content
         return results
+
+    async def fetch_and_parse(self, url: str) -> dict[str, Any]:
+        """Загружает страницу и возвращает структурированные данные парсинга."""
+        html = await self.fetch_url(url)
+        parsed = await self._parser.parse_html(html, url)
+        # Гарантируем наличие ключевых полей контракта Дня 2
+        parsed.setdefault("url", url)
+        parsed.setdefault("title", "")
+        parsed.setdefault("text", "")
+        parsed.setdefault("links", [])
+        parsed.setdefault("metadata", {})
+        return parsed
 
     async def close(self) -> None:
         """Закрывает HTTP-сессию."""
