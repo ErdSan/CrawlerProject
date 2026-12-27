@@ -134,10 +134,10 @@ async def test_fetch_and_parse_returns_structured_data(monkeypatch):
     """
 
     async with AsyncCrawler(max_concurrent=2) as crawler:
-        async def fake_fetch_url(url: str) -> str:
-            return html
+        async def fake_fetch_html(url: str, **kwargs) -> tuple[str, str]:
+            return html, url
 
-        monkeypatch.setattr(crawler, "fetch_url", fake_fetch_url)
+        monkeypatch.setattr(crawler, "_fetch_html", fake_fetch_html)
         result = await crawler.fetch_and_parse("https://example.com/start")
 
     assert result["url"] == "https://example.com/start"

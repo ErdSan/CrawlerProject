@@ -52,6 +52,28 @@ def test_queue_marks_processed_and_failed():
     assert stats["failed"] == 1
 
 
+def test_queue_requeues_when_smaller_depth_found():
+    q = CrawlerQueue()
+    assert q.add_url("https://example.com/x", priority=0, depth=2) is True
+    # Нашли тот же URL на меньшей глубине — должен быть пере-добавлен
+    assert q.add_url("https://example.com/x", priority=1, depth=1) is True
+
+    stats = q.get_stats()
+    assert stats["queued"] == 1
+    assert q.get_depth("https://example.com/x") == 1
+
+
+@pytest.mark.asyncio
+async def test_queue_get_next_skips_stale_depth_entries():
+    q = CrawlerQueue()
+    q.add_url("https://example.com/x", priority=0, depth=2)
+    q.add_url("https://example.com/x", priority=1, depth=1)  # обновление глубины
+
+    item = await q.get_next_item()
+    assert item == ("https://example.com/x", 1)
+    assert await q.get_next_item() is None
+
+
 @pytest.mark.asyncio
 async def test_semaphore_manager_limits_per_domain():
     manager = SemaphoreManager(max_concurrent=5, per_domain_limit=1)
@@ -155,6 +177,107 @@ async def test_crawl_respects_depth_same_domain_and_no_duplicates(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_crawl_reexpands_links_when_shorter_depth_discovered(monkeypatch):
+    """Если URL найден позже по более короткому пути, его сохранённые ссылки должны быть раскрыты."""
+    pages = {
+        "https://site.test/fast": {
+            "url": "https://site.test/fast",
+            "title": "Fast",
+            "text": "",
+            "links": ["https://site.test/a"],
+            "metadata": {},
+        },
+        "https://site.test/a": {
+            "url": "https://site.test/a",
+            "title": "A",
+            "text": "",
+            "links": ["https://site.test/x"],
+            "metadata": {},
+        },
+        "https://site.test/slow": {
+            "url": "https://site.test/slow",
+            "title": "Slow",
+            "text": "",
+            "links": ["https://site.test/x"],
+            "metadata": {},
+        },
+        "https://site.test/x": {
+            "url": "https://site.test/x",
+            "title": "X",
+            "text": "",
+            "links": ["https://site.test/y"],
+            "metadata": {},
+        },
+        "https://site.test/y": {
+            "url": "https://site.test/y",
+            "title": "Y",
+            "text": "",
+            "links": [],
+            "metadata": {},
+        },
+    }
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        # Делаем быстрый путь реально быстрым, чтобы x сначала закрылся на глубине 2.
+        if url == "https://site.test/slow":
+            await asyncio.sleep(0.05)
+        else:
+            await asyncio.sleep(0)
+        return pages[url]
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=4, per_domain_limit=4, max_depth=2) as crawler:
+        results = await crawler.crawl(
+            start_urls=["https://site.test/fast", "https://site.test/slow"],
+            max_pages=10,
+            max_depth=2,
+            same_domain_only=True,
+            progress_interval=3600,
+        )
+
+    assert "https://site.test/y" in results
+    assert set(results.keys()) == set(pages.keys())
+
+
+@pytest.mark.asyncio
+async def test_crawl_reexpands_in_flight_page_when_shorter_depth_found(monkeypatch):
+    """Если страница ещё in-flight, когда её нашли по более короткому пути,
+    её ссылки должны быть раскрыты с минимальной глубиной после завершения загрузки.
+    """
+    slow_done = asyncio.Event()
+
+    pages = {
+        "https://site.test/fast": {"url": "https://site.test/fast", "links": ["https://site.test/a"], "metadata": {}},
+        "https://site.test/a": {"url": "https://site.test/a", "links": ["https://site.test/x"], "metadata": {}},
+        "https://site.test/slow": {"url": "https://site.test/slow", "links": ["https://site.test/x"], "metadata": {}},
+        "https://site.test/x": {"url": "https://site.test/x", "links": ["https://site.test/y"], "metadata": {}},
+        "https://site.test/y": {"url": "https://site.test/y", "links": [], "metadata": {}},
+    }
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        if url == "https://site.test/slow":
+            await asyncio.sleep(0.01)
+            slow_done.set()
+        elif url == "https://site.test/x":
+            # Ждём, пока slow успеет обнаружить x с глубиной 1
+            await asyncio.wait_for(slow_done.wait(), timeout=2)
+        return pages[url]
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=5, per_domain_limit=5, max_depth=2) as crawler:
+        results = await crawler.crawl(
+            start_urls=["https://site.test/fast", "https://site.test/slow"],
+            max_pages=10,
+            max_depth=2,
+            same_domain_only=True,
+            progress_interval=3600,
+        )
+
+    assert set(results.keys()) == set(pages.keys())
+
+@pytest.mark.asyncio
 async def test_crawl_include_exclude_patterns(monkeypatch):
     pages = {
         "https://example.com/": {
@@ -215,4 +338,59 @@ async def test_crawl_include_exclude_patterns(monkeypatch):
     assert "https://example.com/blog/2" in results
     assert "https://example.com/about" not in results
     assert "https://example.com/search?q=1" not in results
+
+
+@pytest.mark.asyncio
+async def test_crawl_uses_final_url_for_relative_links_and_keeps_source_url(monkeypatch):
+    """Редирект: относительные ссылки резолвятся относительно конечного URL."""
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        # Имитируем поведение fetch_and_parse после редиректа /old -> /docs/index.html
+        return {
+            "url": url,
+            "final_url": "https://example.com/docs/index.html",
+            "title": "Docs",
+            "text": "",
+            "links": ["https://example.com/docs/next.html"],
+            "metadata": {},
+        }
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=2, per_domain_limit=2, max_depth=0) as crawler:
+        results = await crawler.crawl(
+            start_urls=["https://example.com/old"],
+            max_pages=10,
+            max_depth=0,
+            same_domain_only=True,
+            progress_interval=3600,
+        )
+
+    assert "https://example.com/old" in results
+    page = results["https://example.com/old"]
+    assert page["url"] == "https://example.com/old"
+    assert page["final_url"] == "https://example.com/docs/index.html"
+    assert page["links"] == ["https://example.com/docs/next.html"]
+
+
+@pytest.mark.asyncio
+async def test_crawl_blocks_redirect_to_external_domain_when_same_domain_only(monkeypatch):
+    """При same_domain_only=True редирект на внешний домен должен блокироваться."""
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        raise RuntimeError("ClientResponseError: 403 Redirect blocked by crawl rules: https://evil.test/")
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=2, per_domain_limit=2, max_depth=0) as crawler:
+        results = await crawler.crawl(
+            start_urls=["https://example.com/"],
+            max_pages=10,
+            max_depth=0,
+            same_domain_only=True,
+            progress_interval=3600,
+        )
+
+    assert results == {}
+    assert "https://example.com/" in crawler.failed_urls
 

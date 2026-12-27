@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import aiohttp
 
@@ -69,23 +69,118 @@ class AsyncCrawler:
             )
         return self._session
 
-    async def _fetch_html(self, url: str) -> str:
-        """Выполняет HTTP-запрос и возвращает HTML (без захвата семафоров)."""
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        """Нормализует URL для обхода (без фрагмента)."""
+        clean, _frag = urldefrag((url or "").strip())
+        return clean
+
+    def _validate_redirect_target(
+        self,
+        redirect_url: str,
+        *,
+        base_netlocs: set[str],
+        same_domain_only: bool,
+        include_patterns: list[str] | None,
+        exclude_patterns: list[str] | None,
+    ) -> str:
+        """Проверяет каждый промежуточный redirect-URL до перехода."""
+        normalized = self._normalize_url(redirect_url)
+        if not self._is_allowed_url(
+            normalized,
+            base_netlocs=base_netlocs,
+            same_domain_only=same_domain_only,
+            include_patterns=include_patterns,
+            exclude_patterns=exclude_patterns,
+        ):
+            raise aiohttp.ClientError(f"Redirect blocked by crawl rules: {redirect_url}")
+        return normalized
+
+    async def _fetch_html(
+        self,
+        url: str,
+        *,
+        base_netlocs: set[str] | None = None,
+        same_domain_only: bool = True,
+        include_patterns: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
+        enforce_rules: bool = False,
+    ) -> tuple[str, str]:
+        """Выполняет HTTP-запрос и возвращает (html, final_url).
+
+        Если enforce_rules=True, каждый redirect проверяется до перехода.
+        """
         session = self._ensure_session()
         self._logger.info("Начало загрузки: %s", url)
         start = time.perf_counter()
+
+        rules_netlocs = base_netlocs or {urlparse(self._normalize_url(url)).netloc.lower()}
+
         try:
-            async with session.get(url) as response:
-                content = await response.text()
-                elapsed = time.perf_counter() - start
-                self._logger.info(
-                    "Успешно загружено: %s (status=%s, bytes=%s, %.2fs)",
-                    url,
-                    response.status,
-                    len(content),
-                    elapsed,
+            current_url = self._normalize_url(url)
+            if enforce_rules:
+                self._validate_redirect_target(
+                    current_url,
+                    base_netlocs=rules_netlocs,
+                    same_domain_only=same_domain_only,
+                    include_patterns=include_patterns,
+                    exclude_patterns=exclude_patterns,
                 )
-                return content
+
+            max_redirects = 10
+            redirects_left = max_redirects
+            while True:
+                async with session.get(current_url, allow_redirects=False) as response:
+                    # Ручная обработка редиректов, чтобы проверять каждый Location до перехода.
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise aiohttp.ClientResponseError(
+                                request_info=response.request_info,
+                                history=response.history,
+                                status=response.status,
+                                message="Redirect without Location header",
+                                headers=response.headers,
+                            )
+                        if redirects_left <= 0:
+                            raise aiohttp.TooManyRedirects(
+                                request_info=response.request_info,
+                                history=response.history,
+                                status=response.status,
+                                message="Too many redirects",
+                                headers=response.headers,
+                            )
+
+                        next_url = self._normalize_url(urljoin(str(response.url), response.headers["Location"]))
+                        if enforce_rules:
+                            self._validate_redirect_target(
+                                next_url,
+                                base_netlocs=rules_netlocs,
+                                same_domain_only=same_domain_only,
+                                include_patterns=include_patterns,
+                                exclude_patterns=exclude_patterns,
+                            )
+
+                        # Для 301/302/303 после POST меняется метод, но мы используем GET.
+                        # Освобождаем тело ответа и идём дальше.
+                        await response.release()
+                        current_url = next_url
+                        redirects_left -= 1
+                        continue
+
+                    response.raise_for_status()
+                    content = await response.text()
+                    final_url = self._normalize_url(str(response.url))
+                    elapsed = time.perf_counter() - start
+                    self._logger.info(
+                        "Успешно загружено: %s (final_url=%s, status=%s, bytes=%s, %.2fs)",
+                        url,
+                        final_url,
+                        response.status,
+                        len(content),
+                        elapsed,
+                    )
+                    return content, final_url
         except asyncio.TimeoutError as exc:
             self._logger.error("Таймаут при загрузке %s: %s", url, exc)
             raise
@@ -110,7 +205,8 @@ class AsyncCrawler:
     async def fetch_url(self, url: str) -> str:
         """Загружает одну страницу и возвращает её текст."""
         async with SemaphoreLease(self._semaphore_manager, url):
-            return await self._fetch_html(url)
+            html, _final_url = await self._fetch_html(url)
+            return html
 
     async def fetch_urls(self, urls: Iterable[str]) -> dict[str, str]:
         """Параллельно загружает список URL.
@@ -134,27 +230,38 @@ class AsyncCrawler:
                 results[url] = content
         return results
 
-    async def _parse_html_content(self, html: str, url: str) -> dict[str, Any]:
-        parsed = await self._parser.parse_html(html, url)
-        parsed.setdefault("url", url)
+    async def _parse_html_content(self, html: str, source_url: str, *, base_url: str | None = None) -> dict[str, Any]:
+        """Парсит HTML.
+
+        base_url — конечный URL после редиректов (для резолва относительных ссылок).
+        source_url — исходный URL запроса (сохраняется в результате как url).
+        """
+        parse_base = base_url or source_url
+        parsed = await self._parser.parse_html(html, parse_base)
+        parsed["url"] = source_url
+        parsed["final_url"] = parse_base
         parsed.setdefault("title", "")
         parsed.setdefault("text", "")
         parsed.setdefault("links", [])
         parsed.setdefault("metadata", {})
         return parsed
 
-    async def fetch_and_parse(self, url: str) -> dict[str, Any]:
-        """Загружает страницу и возвращает структурированные данные парсинга."""
-        html = await self.fetch_url(url)
-        return await self._parse_html_content(html, url)
+    async def fetch_and_parse(self, url: str, *, crawl_rules: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Загружает страницу и возвращает структурированные данные парсинга.
+
+        crawl_rules — опциональные правила обхода (при передаче из crawl):
+        каждый redirect проверяется до перехода; база для относительных ссылок —
+        конечный response.url, а поле url сохраняет исходный адрес.
+        """
+        source_url = self._normalize_url(url)
+        rules = crawl_rules or {}
+        async with SemaphoreLease(self._semaphore_manager, source_url):
+            html, final_url = await self._fetch_html(source_url, **rules)
+        return await self._parse_html_content(html, source_url, base_url=final_url)
 
     # -------------------------
     # День 3: crawl / очередь
     # -------------------------
-
-    @staticmethod
-    def _normalize_start_url(url: str) -> str:
-        return url.strip()
 
     @staticmethod
     def _same_domain(url: str, base_netlocs: set[str]) -> bool:
@@ -227,7 +334,7 @@ class AsyncCrawler:
         self.failed_urls.clear()
         self.processed_urls.clear()
 
-        normalized_starts = [self._normalize_start_url(u) for u in start_urls if self._normalize_start_url(u)]
+        normalized_starts = [self._normalize_url(u) for u in start_urls if self._normalize_url(u)]
         base_netlocs = {urlparse(u).netloc.lower() for u in normalized_starts if urlparse(u).netloc}
         queued_count = 0
         for url in normalized_starts:
@@ -251,6 +358,11 @@ class AsyncCrawler:
         in_flight = 0
         started_at = time.perf_counter()
 
+        # discovered_depths[url] = минимальная найденная глубина URL
+        discovered_depths: dict[str, int] = {u: 0 for u in normalized_starts}
+        # page_links[url] = ссылки, извлечённые с уже загруженной страницы (для пере-раскрытия без refetch)
+        page_links: dict[str, list[str]] = {}
+
         async def report_progress_loop() -> None:
             while not stop_event.is_set():
                 await asyncio.sleep(progress_interval)
@@ -271,6 +383,56 @@ class AsyncCrawler:
                     speed,
                     len(sem_stats.get("active_by_domain", {})),
                 )
+
+        def _enqueue_discovered_links(
+            links: list[str],
+            parent_depth: int,
+            *,
+            allow_visited_reexpand: bool = True,
+            expansion_stack: frozenset[str] = frozenset(),
+        ) -> None:
+            """Добавляет ссылки в очередь с учётом минимальной глубины.
+
+            Если ссылка ведёт на уже загруженную страницу, но с меньшей глубиной,
+            её сохранённые ссылки раскрываются повторно без повторной загрузки.
+            """
+            if parent_depth >= max_depth:
+                return
+            child_depth = parent_depth + 1
+            priority = max(0, max_depth - child_depth)
+            for link in links:
+                normalized = self._normalize_url(link)
+                if not self._is_allowed_url(
+                    normalized,
+                    base_netlocs=base_netlocs,
+                    same_domain_only=same_domain_only,
+                    include_patterns=include_patterns,
+                    exclude_patterns=exclude_patterns,
+                ):
+                    continue
+                if normalized in self.failed_urls:
+                    continue
+
+                prev_depth = discovered_depths.get(normalized)
+                if prev_depth is not None and child_depth >= prev_depth:
+                    continue
+
+                discovered_depths[normalized] = child_depth
+
+                if normalized in self.visited_urls:
+                    # Страница уже загружена: пере-раскрываем сохранённые ссылки без повторной загрузки.
+                    if allow_visited_reexpand and normalized not in expansion_stack:
+                        saved_links = page_links.get(normalized, [])
+                        if saved_links and child_depth < max_depth:
+                            _enqueue_discovered_links(
+                                saved_links,
+                                child_depth,
+                                allow_visited_reexpand=True,
+                                expansion_stack=expansion_stack | {normalized},
+                            )
+                    continue
+
+                queue.add_url(normalized, priority=priority, depth=child_depth)
 
         async def worker(worker_id: int) -> None:
             nonlocal in_flight
@@ -303,31 +465,27 @@ class AsyncCrawler:
                     in_flight += 1
 
                 try:
-                    # Используем fetch_and_parse (совместимо с monkeypatch/переопределением),
-                    # при этом сам метод управляет лимитами конкурентности.
-                    result = await self.fetch_and_parse(url)
+                    crawl_rules = {
+                        "base_netlocs": base_netlocs,
+                        "same_domain_only": same_domain_only,
+                        "include_patterns": include_patterns,
+                        "exclude_patterns": exclude_patterns,
+                        "enforce_rules": True,
+                    }
+                    result = await self.fetch_and_parse(url, crawl_rules=crawl_rules)
 
                     async with state_lock:
-                        # Повторная проверка лимита (на случай гонки)
                         if len(self.processed_urls) >= max_pages:
                             pass
                         else:
                             self.processed_urls[url] = result
                             queue.mark_processed(url)
-
-                            if depth < max_depth:
-                                for link in result.get("links", []):
-                                    if not self._is_allowed_url(
-                                        link,
-                                        base_netlocs=base_netlocs,
-                                        same_domain_only=same_domain_only,
-                                        include_patterns=include_patterns,
-                                        exclude_patterns=exclude_patterns,
-                                    ):
-                                        continue
-                                    if link in self.visited_urls or link in self.failed_urls:
-                                        continue
-                                    queue.add_url(link, priority=max(0, max_depth - depth - 1), depth=depth + 1)
+                            links = list(result.get("links", []))
+                            page_links[url] = links
+                            # Может оказаться, что пока страница была in-flight,
+                            # её нашли по более короткому пути — раскрываем с минимальной глубины.
+                            effective_depth = min(depth, discovered_depths.get(url, depth))
+                            _enqueue_discovered_links(links, effective_depth, allow_visited_reexpand=True)
 
                         if len(self.processed_urls) >= max_pages:
                             stop_event.set()
@@ -384,3 +542,4 @@ class AsyncCrawler:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
+

@@ -9,13 +9,13 @@ from typing import Any
 
 @dataclass(order=True)
 class _PrioritizedItem:
-    sort_key: tuple[int, int]
+    sort_key: tuple[int, int, int]
     url: str = field(compare=False)
     depth: int = field(compare=False, default=0)
 
 
 class CrawlerQueue:
-    """Очередь URL с приоритетами и отслеживанием состояния."""
+    """Очередь URL с приоритетами, глубиной и отслеживанием состояния."""
 
     def __init__(self) -> None:
         self._heap: list[_PrioritizedItem] = []
@@ -29,22 +29,24 @@ class CrawlerQueue:
     def add_url(self, url: str, priority: int = 0, depth: int = 0) -> bool:
         """Добавляет URL в очередь.
 
-        Args:
-            url: URL для добавления.
-            priority: Чем больше значение, тем выше приоритет.
-            depth: Глубина обхода для URL.
+        Если URL уже известен, но найден с меньшей глубиной, очередь обновляется
+        (поддержка обхода по уровням/минимальной глубины).
 
         Returns:
-            True, если URL добавлен; False, если он уже был в очереди/обработан.
+            True, если URL добавлен или обновлён; False, если добавлять не нужно.
         """
         if not url:
             return False
-        if url in self._queued or url in self._processed or url in self._failed:
+        if url in self._processed or url in self._failed:
+            return False
+
+        known_depth = self._depths.get(url)
+        if url in self._queued and known_depth is not None and depth >= known_depth:
             return False
 
         count = next(self._counter)
-        # heapq — min-heap, поэтому инвертируем priority.
-        item = _PrioritizedItem(sort_key=(-priority, count), url=url, depth=depth)
+        # heapq — min-heap: сначала больший priority, затем меньшая depth.
+        item = _PrioritizedItem(sort_key=(-priority, depth, count), url=url, depth=depth)
         heapq.heappush(self._heap, item)
         self._queued.add(url)
         self._depths[url] = depth
@@ -52,31 +54,42 @@ class CrawlerQueue:
 
     async def get_next(self) -> str | None:
         """Возвращает следующий URL из очереди или None, если очередь пуста."""
-        async with self._condition:
-            if not self._heap:
-                return None
-            item = heapq.heappop(self._heap)
-            self._queued.discard(item.url)
-            self._condition.notify_all()
-            return item.url
+        item = await self.get_next_item(timeout=None)
+        return None if item is None else item[0]
 
     async def get_next_item(self, timeout: float | None = None) -> tuple[str, int] | None:
         """Возвращает (url, depth) или None.
 
-        Если timeout задан, ждёт появления элемента указанное время.
+        Пропускает устаревшие записи (stale), если URL был пере-добавлен с меньшей глубиной.
         """
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         async with self._condition:
-            if not self._heap and timeout is not None:
+            while True:
+                while self._heap:
+                    item = heapq.heappop(self._heap)
+                    current_depth = self._depths.get(item.url)
+
+                    # Устаревшая запись после обновления глубины
+                    if current_depth is None or item.depth != current_depth:
+                        continue
+                    if item.url in self._processed or item.url in self._failed:
+                        self._queued.discard(item.url)
+                        continue
+
+                    self._queued.discard(item.url)
+                    self._condition.notify_all()
+                    return item.url, item.depth
+
+                if timeout is None:
+                    return None
+
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return None
                 try:
-                    await asyncio.wait_for(self._condition.wait_for(lambda: bool(self._heap)), timeout=timeout)
+                    await asyncio.wait_for(self._condition.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
                     return None
-            if not self._heap:
-                return None
-            item = heapq.heappop(self._heap)
-            self._queued.discard(item.url)
-            self._condition.notify_all()
-            return item.url, item.depth
 
     def mark_processed(self, url: str) -> None:
         """Помечает URL как обработанный."""
@@ -103,7 +116,7 @@ class CrawlerQueue:
     def get_stats(self) -> dict[str, Any]:
         """Возвращает статистику очереди."""
         return {
-            "queued": len(self._heap),
+            "queued": len(self._queued),
             "processed": len(self._processed),
             "failed": len(self._failed),
             "seen": len(self._depths),

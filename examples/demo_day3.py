@@ -40,10 +40,18 @@ async def main() -> None:
             progress_interval=1.0,
         )
 
+    output_dir = ROOT / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / "day3_results.json"
+
+    # Полный словарь результатов обхода сохраняется в JSON
+    output_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+
     print("\n" + "=" * 70)
     print(f"Обработано страниц: {len(results)}")
     print(f"Ошибок: {len(crawler.failed_urls)}")
     print(f"Посещено URL: {len(crawler.visited_urls)}")
+    print(f"Результаты сохранены в: {output_path}")
     print("=" * 70)
 
     for url, data in list(results.items())[:10]:
