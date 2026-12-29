@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -356,6 +356,9 @@ class AsyncCrawler:
         stop_event = asyncio.Event()
         state_lock = asyncio.Lock()
         in_flight = 0
+        # Резервируем слоты под max_pages, чтобы не запускать лишние загрузки
+        # и не отбрасывать уже скачанные страницы при параллельном обходе.
+        reserved_slots = 0
         started_at = time.perf_counter()
 
         # discovered_depths[url] = минимальная найденная глубина URL
@@ -435,10 +438,10 @@ class AsyncCrawler:
                 queue.add_url(normalized, priority=priority, depth=child_depth)
 
         async def worker(worker_id: int) -> None:
-            nonlocal in_flight
+            nonlocal in_flight, reserved_slots
             while not stop_event.is_set():
                 async with state_lock:
-                    if len(self.processed_urls) >= max_pages:
+                    if reserved_slots >= max_pages and in_flight == 0:
                         stop_event.set()
                         await queue.notify()
                         return
@@ -453,14 +456,24 @@ class AsyncCrawler:
                     continue
 
                 url, depth = item
+                reserved = False
 
                 async with state_lock:
                     if url in self.visited_urls or url in self.failed_urls:
                         continue
-                    if len(self.processed_urls) >= max_pages:
-                        stop_event.set()
-                        await queue.notify()
-                        return
+                    if reserved_slots >= max_pages:
+                        # Лимит уже зарезервирован под страницы в работе/готовые.
+                        # Возвращаем URL в очередь: слот может освободиться при ошибке.
+                        queue.add_url(url, priority=max(0, max_depth - depth), depth=depth)
+                        if in_flight == 0:
+                            stop_event.set()
+                            await queue.notify()
+                            return
+                        continue
+
+                    # Резервируем место в лимите до запуска загрузки.
+                    reserved_slots += 1
+                    reserved = True
                     self.visited_urls.add(url)
                     in_flight += 1
 
@@ -475,17 +488,15 @@ class AsyncCrawler:
                     result = await self.fetch_and_parse(url, crawl_rules=crawl_rules)
 
                     async with state_lock:
-                        if len(self.processed_urls) >= max_pages:
-                            pass
-                        else:
-                            self.processed_urls[url] = result
-                            queue.mark_processed(url)
-                            links = list(result.get("links", []))
-                            page_links[url] = links
-                            # Может оказаться, что пока страница была in-flight,
-                            # её нашли по более короткому пути — раскрываем с минимальной глубины.
-                            effective_depth = min(depth, discovered_depths.get(url, depth))
-                            _enqueue_discovered_links(links, effective_depth, allow_visited_reexpand=True)
+                        # Слот был зарезервирован до загрузки, поэтому сохраняем результат.
+                        self.processed_urls[url] = result
+                        queue.mark_processed(url)
+                        links = list(result.get("links", []))
+                        page_links[url] = links
+                        # Даже если страница была in-flight,
+                        # но к нам пришли по более короткому пути - раскрываем с минимальной глубиной.
+                        effective_depth = min(depth, discovered_depths.get(url, depth))
+                        _enqueue_discovered_links(links, effective_depth, allow_visited_reexpand=True)
 
                         if len(self.processed_urls) >= max_pages:
                             stop_event.set()
@@ -496,17 +507,26 @@ class AsyncCrawler:
                     async with state_lock:
                         self.failed_urls[url] = err_text
                         queue.mark_failed(url, err_text)
+                        # Освобождаем зарезервированный слот, чтобы можно было попробовать другой URL.
+                        if reserved and reserved_slots > 0:
+                            reserved_slots -= 1
+                            reserved = False
                     self._logger.warning("Не удалось обработать %s: %s", url, err_text)
                 finally:
                     async with state_lock:
                         in_flight -= 1
-                        if len(self.processed_urls) >= max_pages:
+                        # На всякий случай освобождаем слот, если он был зарезервирован,
+                        # но результат не был сохранён и ошибка не была зафиксирована штатно.
+                        if reserved and url not in self.processed_urls:
+                            if reserved_slots > 0:
+                                reserved_slots -= 1
+                            reserved = False
+                        if len(self.processed_urls) >= max_pages or (reserved_slots >= max_pages and in_flight == 0):
                             stop_event.set()
                             await queue.notify()
                         elif queue.is_empty() and in_flight == 0:
                             stop_event.set()
                             await queue.notify()
-
         reporter = asyncio.create_task(report_progress_loop(), name="crawler-progress")
         workers = [asyncio.create_task(worker(i), name=f"crawler-worker-{i}") for i in range(worker_count)]
         try:

@@ -39,7 +39,9 @@ class SemaphoreManager:
         await self._global.acquire()
         try:
             await domain_sem.acquire()
-        except Exception:
+        except BaseException:
+            # Важно освободить глобальный слот и при отмене (CancelledError),
+            # иначе семафор "протечёт" и заблокирует последующие запросы.
             self._global.release()
             raise
 
