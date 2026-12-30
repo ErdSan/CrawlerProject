@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import aiohttp
 import pytest
 
 from crawler import AsyncCrawler, CrawlerQueue, SemaphoreManager
@@ -393,4 +394,88 @@ async def test_crawl_blocks_redirect_to_external_domain_when_same_domain_only(mo
 
     assert results == {}
     assert "https://example.com/" in crawler.failed_urls
+
+
+@pytest.mark.asyncio
+async def test_crawl_does_not_hang_when_all_max_pages_slots_reserved(monkeypatch):
+    """max_pages=3 и 3 воркера: стартовая страница отдаёт три ссылки.
+
+    Два слота заняты загрузками in-flight, третий воркер упирается в лимит резерва.
+    Он не должен возвращать ссылку в очередь по кругу без ожидания: такой цикл
+    не отдаёт управление event loop, и начатые загрузки не могут завершиться.
+    """
+    root = "https://site.test/"
+    a = "https://site.test/a"
+    b = "https://site.test/b"
+    c = "https://site.test/c"
+    pages = {
+        root: {"url": root, "title": "Root", "text": "", "links": [a, b, c], "metadata": {}},
+        a: {"url": a, "title": "A", "text": "", "links": [], "metadata": {}},
+        b: {"url": b, "title": "B", "text": "", "links": [], "metadata": {}},
+        c: {"url": c, "title": "C", "text": "", "links": [], "metadata": {}},
+    }
+    calls: list[str] = []
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        calls.append(url)
+        if url != root:
+            # Держим слоты занятыми, чтобы свободный воркер упёрся в исчерпанный резерв.
+            await asyncio.sleep(0.05)
+        return pages[url]
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=3, per_domain_limit=3, max_depth=1) as crawler:
+        results = await asyncio.wait_for(
+            crawler.crawl(
+                start_urls=[root],
+                max_pages=3,
+                max_depth=1,
+                same_domain_only=True,
+                progress_interval=3600,
+            ),
+            timeout=5,
+        )
+
+    assert len(results) == 3
+    assert root in results
+    assert set(results) <= {root, a, b, c}
+    # Лишняя загрузка сверх max_pages не запускалась, уже загруженные страницы не отброшены.
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_crawl_wakes_waiting_worker_when_slot_freed_by_error(monkeypatch):
+    """Воркер, ожидающий слот, должен проснуться после освобождения резерва при ошибке."""
+    root = "https://site.test/"
+    bad = "https://site.test/bad"
+    good = "https://site.test/good"
+    pages = {
+        root: {"url": root, "title": "Root", "text": "", "links": [bad, good], "metadata": {}},
+        good: {"url": good, "title": "Good", "text": "", "links": [], "metadata": {}},
+    }
+
+    async def fake_fetch_and_parse(self, url: str, **kwargs):
+        if url == bad:
+            # Пока bad грузится, второй воркер ждёт освобождения слота.
+            await asyncio.sleep(0.05)
+            raise aiohttp.ClientError("boom")
+        return pages[url]
+
+    monkeypatch.setattr(AsyncCrawler, "fetch_and_parse", fake_fetch_and_parse)
+
+    async with AsyncCrawler(max_concurrent=3, per_domain_limit=3, max_depth=1) as crawler:
+        results = await asyncio.wait_for(
+            crawler.crawl(
+                start_urls=[root],
+                max_pages=2,
+                max_depth=1,
+                same_domain_only=True,
+                progress_interval=3600,
+            ),
+            timeout=5,
+        )
+
+    assert set(results) == {root, good}
+    assert bad in crawler.failed_urls
 

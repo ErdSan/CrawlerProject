@@ -354,7 +354,10 @@ class AsyncCrawler:
             return {}
 
         stop_event = asyncio.Event()
-        state_lock = asyncio.Lock()
+        # Condition, а не Lock: при исчерпанном резерве max_pages воркер должен
+        # ждать сигнала об освобождении слота/достижении лимита, а не крутить цикл
+        # без единого await, отдающего управление event loop.
+        state_cond = asyncio.Condition()
         in_flight = 0
         # Резервируем слоты под max_pages, чтобы не запускать лишние загрузки
         # и не отбрасывать уже скачанные страницы при параллельном обходе.
@@ -369,7 +372,7 @@ class AsyncCrawler:
         async def report_progress_loop() -> None:
             while not stop_event.is_set():
                 await asyncio.sleep(progress_interval)
-                async with state_lock:
+                async with state_cond:
                     processed = len(self.processed_urls)
                     failed = len(self.failed_urls)
                     pending = queue.pending_count()
@@ -440,17 +443,19 @@ class AsyncCrawler:
         async def worker(worker_id: int) -> None:
             nonlocal in_flight, reserved_slots
             while not stop_event.is_set():
-                async with state_lock:
+                async with state_cond:
                     if reserved_slots >= max_pages and in_flight == 0:
                         stop_event.set()
+                        state_cond.notify_all()
                         await queue.notify()
                         return
 
                 item = await queue.get_next_item(timeout=0.5)
                 if item is None:
-                    async with state_lock:
+                    async with state_cond:
                         if stop_event.is_set() or (queue.is_empty() and in_flight == 0):
                             stop_event.set()
+                            state_cond.notify_all()
                             await queue.notify()
                             return
                     continue
@@ -458,17 +463,22 @@ class AsyncCrawler:
                 url, depth = item
                 reserved = False
 
-                async with state_lock:
+                async with state_cond:
                     if url in self.visited_urls or url in self.failed_urls:
                         continue
                     if reserved_slots >= max_pages:
                         # Лимит уже зарезервирован под страницы в работе/готовые.
-                        # Возвращаем URL в очередь: слот может освободиться при ошибке.
+                        # Возвращаем URL в очередь и ждём сигнала об освобождении
+                        # слота (при ошибке) или о достижении лимита. Без ожидания
+                        # здесь был плотный цикл без единого await, отдающего
+                        # управление event loop, и начатые загрузки не завершались.
                         queue.add_url(url, priority=max(0, max_depth - depth), depth=depth)
                         if in_flight == 0:
                             stop_event.set()
+                            state_cond.notify_all()
                             await queue.notify()
                             return
+                        await state_cond.wait()
                         continue
 
                     # Резервируем место в лимите до запуска загрузки.
@@ -487,7 +497,7 @@ class AsyncCrawler:
                     }
                     result = await self.fetch_and_parse(url, crawl_rules=crawl_rules)
 
-                    async with state_lock:
+                    async with state_cond:
                         # Слот был зарезервирован до загрузки, поэтому сохраняем результат.
                         self.processed_urls[url] = result
                         queue.mark_processed(url)
@@ -501,19 +511,23 @@ class AsyncCrawler:
                         if len(self.processed_urls) >= max_pages:
                             stop_event.set()
                             await queue.notify()
+                        # Будим воркеров, ожидающих освобождения слота/остановки.
+                        state_cond.notify_all()
 
                 except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as exc:
                     err_text = f"{type(exc).__name__}: {exc}"
-                    async with state_lock:
+                    async with state_cond:
                         self.failed_urls[url] = err_text
                         queue.mark_failed(url, err_text)
                         # Освобождаем зарезервированный слот, чтобы можно было попробовать другой URL.
                         if reserved and reserved_slots > 0:
                             reserved_slots -= 1
                             reserved = False
+                        # Слот освобождён — сообщаем ожидающим воркерам.
+                        state_cond.notify_all()
                     self._logger.warning("Не удалось обработать %s: %s", url, err_text)
                 finally:
-                    async with state_lock:
+                    async with state_cond:
                         in_flight -= 1
                         # На всякий случай освобождаем слот, если он был зарезервирован,
                         # но результат не был сохранён и ошибка не была зафиксирована штатно.
@@ -527,6 +541,8 @@ class AsyncCrawler:
                         elif queue.is_empty() and in_flight == 0:
                             stop_event.set()
                             await queue.notify()
+                        state_cond.notify_all()
+
         reporter = asyncio.create_task(report_progress_loop(), name="crawler-progress")
         workers = [asyncio.create_task(worker(i), name=f"crawler-worker-{i}") for i in range(worker_count)]
         try:
