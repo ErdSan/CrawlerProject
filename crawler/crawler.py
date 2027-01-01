@@ -201,6 +201,16 @@ class AsyncCrawler:
                 exc,
             )
             raise
+        except UnicodeDecodeError as exc:
+            # Тело ответа не декодируется заявленной кодировкой: это ошибка
+            # конкретного URL, а не всей пакетной загрузки.
+            self._logger.error(
+                "Ошибка декодирования при загрузке %s: %s (%s)",
+                url,
+                type(exc).__name__,
+                exc,
+            )
+            raise
 
     async def fetch_url(self, url: str) -> str:
         """Загружает одну страницу и возвращает её текст."""
@@ -212,14 +222,16 @@ class AsyncCrawler:
         """Параллельно загружает список URL.
 
         Возвращает словарь {url: html} только для успешно загруженных страниц.
-        Ошибки логируются и не прерывают загрузку остальных URL.
+        Ошибки (в том числе ошибка декодирования отдельной страницы) логируются
+        и не прерывают загрузку остальных URL.
         """
         url_list = list(urls)
 
         async def _safe_fetch(url: str) -> tuple[str, str | None]:
             try:
                 return url, await self.fetch_url(url)
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeDecodeError):
+                # Ошибка уже залогирована в _fetch_html; остальные URL продолжаем.
                 return url, None
 
         tasks = [asyncio.create_task(_safe_fetch(url)) for url in url_list]
