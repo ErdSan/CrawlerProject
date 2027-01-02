@@ -56,6 +56,28 @@ class HTMLParser:
             return None
         return absolute
 
+    def _resolve_base_url(self, soup: BeautifulSoup, url: str) -> str:
+        """Возвращает базовый URL документа с учётом первого <base href>.
+
+        <base href> разрешается относительно конечного URL ответа. Если тег
+        отсутствует или его href некорректен, базой остаётся URL страницы.
+        """
+        try:
+            for tag in soup.find_all("base"):
+                href = (tag.get("href") or "").strip()
+                if not href:
+                    continue
+                resolved = self._normalize_url(href, url)
+                if resolved:
+                    return resolved
+                self._logger.warning(
+                    "Некорректный <base href=%r> на %s: используется URL страницы", href, url
+                )
+                return url
+        except Exception as exc:
+            self._logger.warning("Ошибка при разборе <base href> на %s: %s", url, exc)
+        return url
+
     def _is_same_domain(self, url: str, base_url: str) -> bool:
         try:
             return urlparse(url).netloc.lower() == urlparse(base_url).netloc.lower()
@@ -249,6 +271,10 @@ class HTMLParser:
             result["parse_error"] = str(exc)
             return result
 
+        # Базовый адрес для относительных ссылок и изображений: первый <base href>,
+        # разрешённый относительно конечного URL ответа (иначе сам URL страницы).
+        base_url = self._resolve_base_url(soup, url)
+
         # Каждый блок извлечения независим, чтобы вернуть частичный результат.
         try:
             result["metadata"] = self.extract_metadata(soup)
@@ -264,13 +290,13 @@ class HTMLParser:
             self._logger.warning("Частичная ошибка text для %s: %s", url, exc)
 
         try:
-            result["links"] = self.extract_links(soup, url)
+            result["links"] = self.extract_links(soup, base_url)
             result["links_count"] = len(result["links"])
         except Exception as exc:
             self._logger.warning("Частичная ошибка links для %s: %s", url, exc)
 
         try:
-            result["images"] = self.extract_images(soup, url)
+            result["images"] = self.extract_images(soup, base_url)
             result["images_count"] = len(result["images"])
         except Exception as exc:
             self._logger.warning("Частичная ошибка images для %s: %s", url, exc)
